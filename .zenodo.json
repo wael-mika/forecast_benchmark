@@ -1,0 +1,16 @@
+{
+  "title": "forecast_benchmark: code for the paper \"What limits data-driven discharge forecasts? Input data, model design and catchment response in Slovakia\" (Journal of Hydrology: Regional Studies)",
+  "upload_type": "software",
+  "license": "MIT",
+  "creators": [
+    {"name": "Almikaeel, Wael", "affiliation": "Slovak University of Technology in Bratislava"},
+    {"name": "Červeňanská, Michaela", "affiliation": "Slovak University of Technology in Bratislava"},
+    {"name": "Šulek, Peter", "affiliation": "Slovak University of Technology in Bratislava"},
+    {"name": "Šoltész, Andrej", "affiliation": "Slovak University of Technology in Bratislava"}
+  ],
+  "description": "Benchmark code, configurations, analysis and figure scripts for the paper \"What limits data-driven discharge forecasts? Input data, model design and catchment response in Slovakia\", submitted to the Journal of Hydrology: Regional Studies. GRDC discharge data are not included (GRDC terms); see the README for how to obtain them.",
+  "keywords": ["streamflow forecasting", "GRDC", "Slovakia", "LSTM", "XGBoost", "benchmark"],
+  "related_identifiers": [
+    {"identifier": "https://github.com/wael-mika/forecast_benchmark", "relation": "isSupplementTo", "scheme": "url"}
+  ]
+}

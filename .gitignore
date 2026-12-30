@@ -29,3 +29,9 @@ src/*.egg-info/
 
 # GRDC-derived discharge (redistribution restricted; see README data availability)
 data/processed/discharge_daily.parquet
+
+# Training runs (predictions contain observed GRDC discharge) and paper outputs
+runs/
+paper/output/
+# Natural Earth GeoJSON for Figure 1 (download, see paper/README.md)
+data/natural_earth/
