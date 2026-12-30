@@ -43,6 +43,7 @@ from src.models.advanced_neural import (
 from src.training.neural import StationNormalizer, TrainedNeuralExperiment
 from src.training.train import infer_direct_target_columns
 from src.utils.io import ensure_parent_dir, save_csv, save_json
+from src.utils.provenance import code_version
 from src.utils.seed import set_global_seed
 
 
@@ -679,6 +680,31 @@ def _predict_dataset(
     )
 
 
+def _station_mean_loss(
+    loss_function: Any,
+    predictions: np.ndarray,
+    targets: np.ndarray,
+    station_indices: np.ndarray,
+    *,
+    device: Any,
+) -> float:
+    """Mean over stations of the per-station loss in the normalized training space.
+
+    The plain loader loss is a mean over samples, so stations count in proportion
+    to their number of rows; this view gives every station equal weight.
+    """
+    import torch
+
+    station_losses: list[float] = []
+    with torch.no_grad():
+        for station_index in np.unique(station_indices):
+            mask = station_indices == station_index
+            station_predictions = torch.as_tensor(predictions[mask], dtype=torch.float32, device=device)
+            station_targets = torch.as_tensor(targets[mask], dtype=torch.float32, device=device)
+            station_losses.append(float(loss_function(station_predictions, station_targets).item()))
+    return float(np.mean(station_losses)) if station_losses else float("nan")
+
+
 def _build_scale_reference_from_feature_frame(
     feature_df: pd.DataFrame,
     target_columns: list[str],
@@ -1050,14 +1076,23 @@ def train_advanced_neural_experiment(feature_df: pd.DataFrame, config: dict[str,
         bundle.normalizer.station_ids,
     )
     early_stopping_metric = str(config.get("early_stopping_metric", "nse")).lower()
-    if early_stopping_metric not in {"nse", "rmse"}:
+    if early_stopping_metric not in {"nse", "rmse", "val_loss_station_mean"}:
         raise ValueError(
-            f"Unsupported early_stopping_metric: {early_stopping_metric!r}. Choose 'nse' or 'rmse'."
+            f"Unsupported early_stopping_metric: {early_stopping_metric!r}. "
+            "Choose 'nse', 'rmse' or 'val_loss_station_mean'."
         )
     # Primary early-stopping signal. 'rmse': minimize val micro-RMSE (absolute accuracy, better
     # for flood peaks). 'nse': maximize macro-averaged NSE (relative skill, station-equal weighting).
+    # 'val_loss_station_mean': minimize the training loss on validation, averaged per station
+    # first (normalized log space, station-equal weighting).
+    # No checkpoint is selected, and patience does not count, before epoch min_epochs.
+    min_epochs = int(config.get("min_epochs", 1))
+    if min_epochs > max_epochs:
+        raise ValueError(f"min_epochs ({min_epochs}) must not exceed max_epochs ({max_epochs}).")
     best_validation_macro_nse = float("-inf")
     best_validation_micro_rmse = float("inf")
+    best_validation_station_loss = float("inf")
+    stopping_history_rows: list[dict[str, Any]] = []
     best_epoch = 0
     epochs_without_improvement = 0
     best_model_path = artifact_dir / "model.pt"
@@ -1111,6 +1146,14 @@ def train_advanced_neural_experiment(feature_df: pd.DataFrame, config: dict[str,
                 loss_function=loss_function,
             )
             loss_history_rows.append({"epoch": epoch, "split": split_name, "loss": split_loss})
+            if split_name == "validation":
+                validation_station_loss = _station_mean_loss(
+                    loss_function,
+                    normalized_predictions,
+                    _normalized_targets,
+                    station_indices,
+                    device=device,
+                )
             restored_predictions = bundle.normalizer.inverse_transform(normalized_predictions, station_indices)
             actual_targets = epoch_split_feature_frames[split_name].loc[:, bundle.target_columns].to_numpy(dtype=np.float32)
             epoch_metric_rows.append(
@@ -1148,10 +1191,12 @@ def train_advanced_neural_experiment(feature_df: pd.DataFrame, config: dict[str,
         validation_loss = float(validation_loss_rows[-1]["loss"]) if validation_loss_rows else float("nan")
         test_loss_rows = [row for row in loss_history_rows if row["epoch"] == epoch and row["split"] == "test"]
         test_loss = float(test_loss_rows[-1]["loss"]) if test_loss_rows else float("nan")
+        epoch_learning_rate = float(optimizer.param_groups[0]["lr"])
         print(
             f"[advanced:{model_name}] epoch={epoch:03d} train_loss={train_loss:.5f} "
             f"val_loss={validation_loss:.5f} test_loss={test_loss:.5f} "
-            f"val_macro_nse={validation_macro_nse:.5f} val_micro_rmse={validation_micro_rmse:.3f}",
+            f"val_macro_nse={validation_macro_nse:.5f} val_micro_rmse={validation_micro_rmse:.3f} "
+            f"val_loss_station_mean={validation_station_loss:.5f} lr={epoch_learning_rate:.3e}",
             flush=True,
         )
         if scheduler_name == "plateau" and scheduler is not None:
@@ -1176,18 +1221,33 @@ def train_advanced_neural_experiment(feature_df: pd.DataFrame, config: dict[str,
 
         if early_stopping_metric == "rmse":
             improved = np.isfinite(validation_micro_rmse) and validation_micro_rmse < best_validation_micro_rmse
+        elif early_stopping_metric == "val_loss_station_mean":
+            improved = np.isfinite(validation_station_loss) and validation_station_loss < best_validation_station_loss
         else:
             improved = validation_macro_nse > best_validation_macro_nse
+        selectable = epoch >= min_epochs
+        stopping_history_rows.append({
+            "epoch": epoch,
+            "learning_rate": epoch_learning_rate,
+            "train_loss": train_loss,
+            "val_loss": validation_loss,
+            "val_loss_station_mean": validation_station_loss,
+            "val_macro_nse": validation_macro_nse,
+            "val_micro_rmse": validation_micro_rmse,
+            "selectable": selectable,
+            "improved": bool(improved and selectable),
+        })
 
-        if improved:
+        if improved and selectable:
             best_validation_macro_nse = validation_macro_nse
             best_validation_micro_rmse = validation_micro_rmse
+            best_validation_station_loss = validation_station_loss
             best_epoch = epoch
             epochs_without_improvement = 0
             best_model_epoch_path = artifact_dir / f"model_epoch_{epoch:04d}.pt"
             _save_torch_checkpoint(torch, checkpoint_payload, best_model_path)
             _save_torch_checkpoint(torch, checkpoint_payload, best_model_epoch_path)
-        else:
+        elif selectable:
             epochs_without_improvement += 1
 
         if checkpoint_interval > 0 and epoch % checkpoint_interval == 0:
@@ -1258,6 +1318,7 @@ def train_advanced_neural_experiment(feature_df: pd.DataFrame, config: dict[str,
     )
 
     save_csv(loss_history_df, artifact_dir / "loss_history.csv")
+    save_csv(pd.DataFrame(stopping_history_rows), artifact_dir / "stopping_history.csv")
     save_csv(epoch_metrics_df, artifact_dir / "epoch_metrics.csv")
 
     training_summary = {
@@ -1270,6 +1331,12 @@ def train_advanced_neural_experiment(feature_df: pd.DataFrame, config: dict[str,
         "trained_num_epochs": int(loss_history_df["epoch"].max()),
         "best_epoch": best_epoch,
         "best_validation_macro_nse": best_validation_macro_nse,
+        "early_stopping_metric": early_stopping_metric,
+        "min_epochs": min_epochs,
+        "best_validation_micro_rmse": best_validation_micro_rmse,
+        "best_validation_station_loss": best_validation_station_loss,
+        "seed": int(config.get("seed", 42)),
+        **code_version(),
         "device": str(device),
         "batch_size": batch_size,
         "eval_batch_size": eval_batch_size,

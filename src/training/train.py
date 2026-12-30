@@ -33,6 +33,7 @@ import numpy as np
 import pandas as pd
 
 from src.utils.io import ensure_parent_dir, save_csv, save_json
+from src.utils.provenance import code_version
 from src.utils.seed import set_global_seed
 
 
@@ -637,6 +638,10 @@ def train_direct_xgboost_experiment(
         "test_rows": int(len(test_df)),
         "use_station_id_as_feature": bool(config.get("use_station_id_as_feature", True)),
         "per_horizon": per_horizon_summary,
+        "seed": int(config.get("seed", 42)),
+        "num_boost_round": int(config.get("num_boost_round", 500)),
+        "early_stopping_rounds": int(config.get("early_stopping_rounds", 50)),
+        **code_version(),
     }
     if target_transform is not None:
         # With log1p_station_z the per-horizon best_score values (and the

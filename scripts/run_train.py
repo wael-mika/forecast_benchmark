@@ -259,6 +259,19 @@ def _apply_overrides(
         config["device"] = args.device
         modified = True
 
+    # Seed override
+    if args.seed is not None:
+        config["seed"] = int(args.seed)
+        modified = True
+
+    # Generic KEY=VALUE overrides (values parsed as YAML scalars, e.g. 3000, 1e-4, val_loss_station_mean)
+    for item in args.set or []:
+        key, sep, value = item.partition("=")
+        if not sep or not key:
+            raise SystemExit(f"--set expects KEY=VALUE, got {item!r}")
+        config[key.strip()] = yaml.safe_load(value)
+        modified = True
+
     # Loss overrides
     if args.loss:
         config["loss_name"] = args.loss
@@ -362,6 +375,11 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
 
     # Loss overrides
+    p.add_argument("--seed", type=int, default=None, metavar="INT",
+                   help="Override the seed of every run (default: value from each YAML, 42).")
+    p.add_argument("--set", action="append", default=None, metavar="KEY=VALUE",
+                   help="Override any config key for every run, e.g. --set min_epochs=11. Repeatable; "
+                        "the effective config is written to each run's config_snapshot.json.")
     p.add_argument("--loss", choices=["trajectory", "mse", "mae", "smooth_l1"],
                    default=None, help="Override loss_name.")
     p.add_argument("--loss-weights", nargs=3, type=float, metavar="W", default=None,
