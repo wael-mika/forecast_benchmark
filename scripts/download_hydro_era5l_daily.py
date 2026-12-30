@@ -19,7 +19,7 @@ Outputs
 
 Usage
 -----
-    .venv/Scripts/python scripts/download_hydro_era5l_daily.py
+    python scripts/download_hydro_era5l_daily.py
 """
 
 from __future__ import annotations
@@ -81,6 +81,7 @@ def _load_stations() -> list[dict]:
 
 
 def _curl_json(url: str, *, max_attempts: int = 3, wait: int = 65):
+    """GET a URL with curl and parse the JSON."""
     for attempt in range(1, max_attempts + 1):
         raw = subprocess.check_output(["curl", "-sSL", url], text=True)
         payload = json.loads(raw)
@@ -102,6 +103,7 @@ def _curl_json(url: str, *, max_attempts: int = 3, wait: int = 65):
 
 
 def _build_batch_url(batch: list[dict]) -> str:
+    """Open-Meteo archive URL for the ERA5-Land daily variables at several locations."""
     start = min(s["start_date"] for s in batch)
     end = max(s["end_date"] for s in batch)
     q = urllib.parse.urlencode({

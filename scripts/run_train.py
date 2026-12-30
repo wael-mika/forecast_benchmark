@@ -1,61 +1,22 @@
-"""Unified training runner for the Slovak river discharge benchmark.
+"""Train a suite of models: every requested model x input stage, one after another.
 
-This script is the main command-line entry point for benchmark training. It
-maps each requested model/data-level pair to the correct YAML config, prepares
-missing feature parquets when needed, launches training, and stores outputs in
-run-specific folders so repeated suites do not overwrite each other.
+For each pair the base config configs/<model>_<level>.yaml is read, the
+command-line overrides are applied, and scripts/run_experiment.py trains the
+model into runs/<run-name>/<model>_<level>_<window>/. Finished runs are skipped
+unless --force is given. The resolved config of every run is saved as its
+config_snapshot.json; those of the 81 published runs are in configs/paper/.
 
-Use this script when you want to train:
-- one model,
-- a subset of models across one or more data levels, or
-- the full benchmark suite in one command.
-
-Outputs
--------
-    runs/{run_name}/{model}_{level}/
-        model.pt
-        predictions.parquet
-        metrics_summary.csv
-        metrics_by_station.csv
-        loss_history.csv
-        epoch_metrics.csv
-        training_summary.json
-        plots/
-
-    logs/{run_name}/
-        data_prep_<level>.log
-        <model>_<level>.log
-        <model>_<level>_plots.log
+Levels (input stages): context (1), weather (2), hydro_weather (3).
 
 Usage
 -----
-    # Full benchmark: all configured models across all data levels
-    .venv/Scripts/python scripts/run_train.py
+    python scripts/run_train.py --window w14 --run-name my_suite --set min_epochs=11
+    python scripts/run_train.py --window w14 --models ann lstm --levels weather --seed 43
 
-    # Train a named subset
-    .venv/Scripts/python scripts/run_train.py --run-name w30_v2 --models ann lstm --levels weather
-
-    # Override the loss and force CUDA
-    .venv/Scripts/python scripts/run_train.py --loss mse --loss-weights 1.0 1.2 1.5 --device cuda
-
-    # Resume a named suite and skip already completed artifacts
-    .venv/Scripts/python scripts/run_train.py --run-name full_suite
-
-    # Force retraining even if outputs already exist
-    .venv/Scripts/python scripts/run_train.py --run-name full_suite --force
-
-Key Options
------------
-    --models
-        Subset of model names to run.
-    --levels
-        Data levels to run: context, weather, hydro_weather.
-    --run-name
-        Folder name used under runs/ and logs/.
-    --force
-        Retrain even if a model-level artifact directory already looks complete.
-    --skip-plots
-        Skip post-training plot generation.
+Outputs
+-------
+    runs/<run-name>/<model>_<level>_<window>/   see scripts/run_experiment.py
+    logs/<run-name>/<model>_<level>_<window>.log
 """
 
 from __future__ import annotations
@@ -81,9 +42,9 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 # ---------------------------------------------------------------------------
 
 # Every model x level pair maps to configs/{model}_{level}.yaml (uniform naming).
-ALL_MODELS = ["xgboost", "xgboost_scaled", "ann", "lstm", "bilstm", "nhits", "patchtst", "tft", "xlstm", "mamba", "hybrid", "flownet"]
+ALL_MODELS = ["xgboost_scaled", "ann", "lstm", "bilstm", "nhits", "patchtst", "tft", "xlstm", "mamba"]
 ALL_LEVELS = ["context", "weather", "hydro_weather"]
-ALL_WINDOWS = ["w14", "w30"]
+ALL_WINDOWS = ["w14", "w30"]  # the paper uses w14
 
 # Level name → feature-frame stem produced by scripts/prepare_features.py.
 LEVEL_FRAME_STEM: dict[str, str] = {
@@ -94,10 +55,12 @@ LEVEL_FRAME_STEM: dict[str, str] = {
 
 
 def _config_path(model: str, level: str) -> str:
+    """Base config of a model and input stage."""
     return f"configs/{model}_{level}.yaml"
 
 
 def _frame_path(level: str, window: str) -> str:
+    """Feature frame of an input stage and window."""
     return f"data/processed/features/{LEVEL_FRAME_STEM[level]}_{window}_h3.parquet"
 
 
@@ -127,14 +90,17 @@ def _find_python() -> str:
 
 
 def _ts() -> str:
+    """Current time as text, for the log."""
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
 def _log(msg: str) -> None:
+    """Print a time-stamped line."""
     print(f"[{_ts()}] {msg}", flush=True)
 
 
 def _env() -> dict[str, str]:
+    """Environment for the training subprocesses (OpenMP and matplotlib settings)."""
     env = os.environ.copy()
     env.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
     env.setdefault("KMP_INIT_AT_FORK",     "FALSE")
@@ -148,11 +114,8 @@ def _env() -> dict[str, str]:
 
 
 def _is_training_complete(artifact_dir: Path) -> bool:
+    """True if a run directory already holds finished outputs."""
     return all((artifact_dir / s).exists() for s in COMPLETION_SENTINELS)
-
-
-def _is_plot_complete(artifact_dir: Path) -> bool:
-    return (artifact_dir / "plots" / "plot_manifest.json").exists()
 
 
 def _cleanup_epoch_checkpoints(artifact_dir: Path) -> None:
@@ -306,6 +269,7 @@ def _build_log_header(
     artifact_dir: Path,
     config: dict,
 ) -> list[str]:
+    """Header lines written at the top of a run log."""
     lines = [
         f"RUN     : {key}",
         f"CONFIG  : {canonical_path.relative_to(PROJECT_ROOT)}",
@@ -325,6 +289,7 @@ def _build_log_header(
 # ---------------------------------------------------------------------------
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    """Command-line options."""
     p = argparse.ArgumentParser(
         description="Unified training runner — all models × all data levels.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -357,8 +322,6 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     # Execution control
     p.add_argument("--force", action="store_true",
                    help="Retrain even if run_dir already has completed artifacts.")
-    p.add_argument("--skip-plots", action="store_true",
-                   help="Skip per-model plot generation after training.")
 
     # Output
     p.add_argument(
@@ -401,6 +364,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 # ---------------------------------------------------------------------------
 
 def main(argv: list[str] | None = None) -> int:
+    """Train every requested model and stage; return 1 if any run failed."""
     args = _parse_args(argv)
 
     # Apply defaults
@@ -505,29 +469,6 @@ def main(argv: list[str] | None = None) -> int:
                 # Remove intermediate best-epoch snapshots — keep only model.pt
                 if ok and not model.startswith("xgboost"):
                     _cleanup_epoch_checkpoints(artifact_dir)
-
-                # Per-model plots
-                if ok and not args.skip_plots:
-                    if not args.force and _is_plot_complete(artifact_dir):
-                        _log(f"  plots:{key}  already complete -> skip")
-                    else:
-                        if model.startswith("xgboost"):
-                            # plot_xgboost_results.py takes the artifact_dir string
-                            plot_cmd = [python, "scripts/plot_xgboost_results.py",
-                                        config["artifact_dir"]]
-                        else:
-                            # plot_neural_results.py takes the config path
-                            # temp_path is still alive here (inside the try block)
-                            plot_cmd = [python, "scripts/plot_neural_results.py", cfg_to_use]
-
-                        plot_ok, _ = _run(
-                            plot_cmd,
-                            log_path=log_dir / f"{model}_{level}_{args.window}_plots.log",
-                            label=f"{key}:plots",
-                        )
-                        if not plot_ok:
-                            _log(f"  WARNING: plot generation failed for {key} "
-                                 f"(training result kept as OK)")
 
             except Exception as exc:
                 _log(f"FAILED {key}  unexpected exception: {exc}")

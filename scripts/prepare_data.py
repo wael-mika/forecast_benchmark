@@ -18,9 +18,8 @@ Usage
 
 Note
 ----
-    The processed parquet is distributed with the repository as the authoritative
-    artifact. Re-running this script requires the raw GRDC exports, which are not
-    redistributed (see the README data-availability section).
+    The GRDC files and the discharge parquet are not part of the repository
+    (GRDC data may not be redistributed); see the README for how to obtain them.
 """
 
 from __future__ import annotations
@@ -105,8 +104,7 @@ def main() -> None:
     if not raw_data_dir.exists():
         raise FileNotFoundError(
             f"Raw data directory {raw_data_dir} not found. Place the GRDC exports there "
-            "(see the README data-availability section) or use the distributed "
-            "data/processed/discharge_daily.parquet directly."
+            "(see the README)."
         )
 
     files: list[Path] = []

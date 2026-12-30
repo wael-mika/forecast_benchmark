@@ -66,7 +66,7 @@ def test_advanced_model_variants_return_horizon_predictions() -> None:
     station_indices = torch.tensor(bundle.station_indices[:2], dtype=torch.long)
     baseline = torch.tensor(bundle.baseline[:2], dtype=torch.float32)
 
-    for model_name in ["ann", "lstm", "nhits", "patchtst", "tft", "xlstm", "mamba", "hybrid"]:
+    for model_name in ["ann", "lstm", "bilstm", "nhits", "patchtst", "tft", "xlstm", "mamba"]:
         model = _build_advanced_model(model_name, bundle, {"model_name": model_name})
         if model_name == "ann":
             output = model(sequence_features, flat_features, future_features, station_indices, baseline)

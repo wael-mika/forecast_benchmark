@@ -20,7 +20,7 @@ Outputs
 
 Usage
 -----
-    .venv/Scripts/python scripts/assemble_hydro_parquet.py
+    python scripts/assemble_hydro_parquet.py
 """
 
 from __future__ import annotations
@@ -36,6 +36,7 @@ OUT_PATH = PROJECT_ROOT / "data" / "processed" / "reanalysis_hydro_daily.parquet
 
 
 def _daily_json_to_frame(path: Path, prefix: str) -> pd.DataFrame:
+    """One cached Open-Meteo daily response -> (unique_id, ds, <prefix><variable>...) rows."""
     with path.open(encoding="utf-8") as fh:
         p = json.load(fh)
     daily = p.get("daily", {})

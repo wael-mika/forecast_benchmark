@@ -1,19 +1,21 @@
-"""Training helpers for the full-scale neural and hybrid benchmark models.
+"""Training of the eight neural networks (config ``model_variant: advanced``).
 
-This module prepares the richer multivariate input bundles used by the advanced
-architectures in ``src.models.advanced_neural`` and runs their training loop.
-Compared with ``neural.py``, this path supports multichannel history, static
-covariates, known-future features, richer losses, and more flexible sampling
-for large runs.
+Inputs: each gauge's ln(1 + Q) is standardised with its training-split mean and
+SD; the networks predict a correction to persistence on that scale, and
+predictions are mapped back to m3/s. Weather channels covering at least
+``min_sequence_coverage`` of the window form the history sequence; the other
+numeric columns are static inputs, standardised over the training split.
 
-Main helpers
-------------
-prepare_advanced_neural_window_bundle
-    Build multivariate history, static context, and future-known tensors.
-train_advanced_neural_experiment
-    Train one advanced neural or hybrid model and save full artifacts.
-AdvancedNeuralWindowBundle
-    Store the prepared tensors, feature names, and normalization metadata.
+Stopping rule (the paper's): the epoch with the lowest validation loss,
+averaged per gauge and then over gauges (``early_stopping_metric:
+val_loss_station_mean``), is kept. No epoch before ``min_epochs`` can be chosen,
+and training stops after ``early_stopping_patience`` such epochs without
+improvement.
+
+Main functions
+--------------
+prepare_advanced_neural_window_bundle   feature frame -> scaled tensors
+train_advanced_neural_experiment        train one model, save model.pt and the predictions
 """
 
 from __future__ import annotations
@@ -37,8 +39,6 @@ from src.models.advanced_neural import (
     ResidualAdvancedPatchTSTForecaster,
     ResidualAdvancedTemporalFusionTransformerForecaster,
     ResidualAdvancedXLSTMForecaster,
-    ResidualHydroFlowNetForecaster,
-    ResidualHydroHybridForecaster,
 )
 from src.training.neural import StationNormalizer, TrainedNeuralExperiment
 from src.training.train import infer_direct_target_columns
@@ -236,7 +236,7 @@ def prepare_advanced_neural_window_bundle(
     *,
     min_sequence_coverage: float = 0.6,
 ) -> AdvancedNeuralWindowBundle:
-    """Build the multivariate tensors used by the advanced neural and hybrid models."""
+    """Build the scaled history, static and calendar tensors of the neural networks."""
     lag_columns = _infer_target_lag_columns(feature_df)
     target_columns = infer_direct_target_columns(feature_df)
     if not target_columns:
@@ -515,41 +515,6 @@ def _build_advanced_model(
             state_dim=int(config.get("state_dim", 64)),
             num_blocks=int(config.get("num_blocks", 4)),
             kernel_size=int(config.get("kernel_size", 5)),
-            dropout=dropout,
-            head_hidden_dim=int(config.get("head_hidden_dim", 256)),
-            use_parallel_scan=bool(config.get("use_parallel_scan", True)),
-        )
-    if model_name == "hybrid":
-        return ResidualHydroHybridForecaster(
-            sequence_input_dim=sequence_input_dim,
-            static_input_dim=static_input_dim,
-            future_input_dim=future_input_dim,
-            horizon_count=horizon_count,
-            station_count=station_count,
-            embedding_dim=embedding_dim,
-            model_dim=int(config.get("model_dim", 128)),
-            conv_blocks=int(config.get("conv_blocks", 3)),
-            conv_kernel_size=int(config.get("conv_kernel_size", 5)),
-            recurrent_hidden_size=int(config.get("recurrent_hidden_size", 128)),
-            recurrent_layers=int(config.get("recurrent_layers", 2)),
-            attention_heads=int(config.get("attention_heads", 8)),
-            dropout=dropout,
-            head_hidden_dim=int(config.get("head_hidden_dim", 256)),
-        )
-    if model_name == "flownet":
-        return ResidualHydroFlowNetForecaster(
-            sequence_input_dim=sequence_input_dim,
-            static_input_dim=static_input_dim,
-            future_input_dim=future_input_dim,
-            horizon_count=horizon_count,
-            station_count=station_count,
-            embedding_dim=embedding_dim,
-            model_dim=int(config.get("model_dim", 128)),
-            num_mamba_blocks=int(config.get("num_mamba_blocks", 3)),
-            mamba_state_dim=int(config.get("mamba_state_dim", 32)),
-            multi_scale_kernels=config.get("multi_scale_kernels", [3, 7, 14]),
-            attention_heads=int(config.get("attention_heads", 8)),
-            decoder_lstm_layers=int(config.get("decoder_lstm_layers", 2)),
             dropout=dropout,
             head_hidden_dim=int(config.get("head_hidden_dim", 256)),
             use_parallel_scan=bool(config.get("use_parallel_scan", True)),
@@ -932,11 +897,11 @@ def _save_torch_checkpoint(torch: Any, payload: dict[str, Any], path: Path) -> N
 
 
 def train_advanced_neural_experiment(feature_df: pd.DataFrame, config: dict[str, Any]) -> TrainedNeuralExperiment:
-    """Train one advanced neural or hybrid benchmark model on the prepared direct feature frame."""
+    """Train one neural network on a feature frame and return its predictions and scores."""
     torch, nn, DataLoader, TensorDataset = _require_torch()
 
     model_name = str(config.get("model_name", "")).lower()
-    supported_model_names = {"ann", "lstm", "bilstm", "nhits", "patchtst", "tft", "xlstm", "mamba", "hybrid", "flownet"}
+    supported_model_names = {"ann", "lstm", "bilstm", "nhits", "patchtst", "tft", "xlstm", "mamba"}
     if model_name not in supported_model_names:
         raise ValueError(f"train_advanced_neural_experiment supports only {sorted(supported_model_names)}.")
 

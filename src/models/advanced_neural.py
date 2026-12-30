@@ -1,61 +1,27 @@
-"""Full-scale neural forecasting architectures for Slovak river discharge forecasting.
+"""The eight neural networks of the benchmark.
 
-This module contains the production-quality, scaled-up versions of every model
-in the benchmark. All models consume a 30-day multivariate history (discharge +
-optional ERA5 weather / hydrological covariates), optional future covariates
-(known-ahead weather), and a persistence baseline, and output per-horizon
-residual corrections.
+Every network forecasts a correction to persistence: its output for leads
+1-3 days is added to the issue-day discharge, both on the scaled
+ln(1 + Q) of each gauge (see src/training/advanced_neural.py). Inputs are the
+history window (discharge and, from Stage 2, weather channels; 14 days in the
+paper), static inputs (network gauges, window statistics, rolling sums), a
+learned gauge embedding and calendar features of the target days.
 
-All sequence models apply RevIN (Reversible Instance Normalization) before the
-encoder so predictions are scale-invariant across stations with very different
-discharge regimes (e.g., Váh at Trenčín vs. small tributaries).
+Models (config ``model_name``)
+------------------------------
+ann       ResidualAdvancedANNForecaster: residual MLP on the flattened inputs.
+lstm      ResidualAdvancedLSTMForecaster: temporal convolution, LSTM, attention pooling.
+bilstm    the same class with ``bidirectional=True``.
+nhits     ResidualAdvancedNHiTSForecaster: N-HiTS-style pooled MLP blocks (Challu et al., 2023).
+patchtst  ResidualAdvancedPatchTSTForecaster: channel-independent patch transformer (Nie et al., 2023).
+tft       ResidualAdvancedTemporalFusionTransformerForecaster: variable selection, LSTM encoder and
+          decoder, attention (Lim et al., 2021).
+xlstm     ResidualAdvancedXLSTMForecaster: matrix-memory mLSTM blocks (Beck et al., 2024).
+mamba     ResidualAdvancedMambaForecaster: selective state-space blocks (Gu and Dao, 2023).
 
-Models
-------
-ResidualAdvancedANNForecaster
-    Deep residual MLP over flattened history + static features. No recurrence.
-ResidualAdvancedLSTMForecaster
-    Bidirectional LSTM augmented with a depthwise temporal conv pre-processing
-    block and context-conditioned attention pooling.
-ResidualAdvancedNHiTSForecaster
-    Larger N-HiTS (Challu et al. 2023) with MaxPool blocks, condition vectors
-    built from static + future + exogenous history projections.
-ResidualAdvancedPatchTSTForecaster
-    Channel-independent PatchTST (Nie et al. 2023): each input channel runs
-    through a shared Transformer; the forecast is the target channel's head
-    output (paper-faithful, no channel mixing).
-ResidualAdvancedTemporalFusionTransformerForecaster
-    Full TFT (Lim et al. 2021): Variable Selection Networks for past and future,
-    static-context-initialized LSTM encoder/decoder, multi-head interpretable
-    attention, and GLU-gated skip connections throughout.
-ResidualAdvancedXLSTMForecaster
-    Matrix LSTM (mLSTM) blocks from xLSTM (Beck et al. 2024) with expand_factor=2:
-    head_dim=64, causal-conv q/k, stabilized log-space gates, per-head GroupNorm,
-    attention-pooled context fusion.
-ResidualAdvancedMambaForecaster
-    Faithful Mamba selective SSM (Gu & Dao 2023) with ZOH discretization,
-    input-dependent B/C/Δ, and an SE-Net channel gate to suppress irrelevant
-    ERA5 channels before the input projection.
-ResidualHydroHybridForecaster
-    Custom hybrid: depthwise temporal conv blocks → bidirectional LSTM → cross-
-    attention between future tokens and historical memory → GRN decoder head.
-ResidualHydroFlowNetForecaster
-    FlowNet: multi-scale parallel conv (3/7/14/21-day kernels) → stacked Mamba
-    SSM → seq2seq LSTM decoder initialized from encoder state → cross-attention
-    → GRN output. Designed specifically for daily Slovak streamflow.
-
-Shared building blocks (private, prefixed with _)
---------------------------------------------------
-ReversibleInstanceNorm      Per-sample per-channel normalization + denorm (Kim et al. 2022)
-_GatedResidualNetwork       GRN from TFT paper (ELU + GLU + skip + LayerNorm)
-_VariableSelectionNetwork   VSN from TFT paper (per-variable GRN + softmax selection)
-_MambaBlock                 Selective SSM block with ZOH discretization (Gu & Dao 2023)
-_mLSTMBlock                 Matrix LSTM block from xLSTM (Beck et al. 2024)
-_TemporalConvBlock          Gated depthwise conv + pointwise FFN with residual
-_MultiScaleFusion           Parallel conv branches at different kernel sizes, softmax blend
-_AttentionPooling           Context-conditioned soft attention pooling over a sequence
-_StaticEncoder              Projects static + station embedding → fixed-size context vector
-_FutureFeatureEncoder       Horizon embeddings + optional future covariate projection
+LSTM, BiLSTM, PatchTST, TFT, xLSTM and Mamba normalise the history window per
+sample with RevIN (Kim et al., 2022); ANN and N-HiTS do not.
+Building blocks shared by several models start with an underscore.
 """
 
 from __future__ import annotations
@@ -204,7 +170,7 @@ class _AttentionPooling(nn.Module):
 
 
 class _FutureFeatureEncoder(nn.Module):
-    """Encodes known-ahead future covariates into per-horizon tokens.
+    """Encodes the inputs known for the target days (in the paper: calendar features) into per-lead tokens.
 
     Adds a learned horizon index embedding to distinguish h=1 from h=2 from h=3.
     If ``input_dim > 0``, projects the covariate values and adds them to the embedding.
@@ -303,7 +269,7 @@ class ResidualAdvancedANNForecaster(nn.Module):
 
     Input: flattened feature vector (all lag columns, window stats, etc.) concatenated
     with a station embedding and the persistence baseline scalar. No sequence dimension
-    is used — the raw 30-day sequence is ignored.
+    is used — the history is seen only through the flattened vector.
 
     Stacks ``num_blocks`` of ``_ResidualMLPBlock`` at width ``hidden_dim`` for better
     gradient flow than a plain deep MLP. Despite its simplicity, this model is often
@@ -1429,314 +1395,4 @@ class ResidualAdvancedMambaForecaster(nn.Module):
                                       device=sequence_features.device, dtype=sequence_features.dtype)
         future_context = self.future_encoder(future_flat)
         correction = self.head(torch.cat([sequence_summary, static_context, future_context, baseline[:, :1]], dim=1))
-        return baseline + correction
-
-
-class ResidualHydroHybridForecaster(nn.Module):
-    """Conv-recurrent-attention hybrid designed for daily hydrological forecasting.
-
-    Architecture:
-      1. RevIN normalization + linear projection → ``model_dim``.
-      2. ``conv_blocks`` of gated depthwise ``_TemporalConvBlock`` (local pattern extraction).
-      3. Bidirectional LSTM over the projected (not conv-modified) sequence for long-range memory.
-      4. Concatenate conv output + LSTM output → project back to ``model_dim`` (history memory).
-      5. Future covariate tokens (horizon embeddings + projected future features) + static bias.
-      6. Cross-attention: future tokens query the history memory to retrieve relevant context.
-      7. GRN decoder: fused [future | attended | global_context | static | baseline] → correction.
-
-    The parallel conv + LSTM branches give complementary views: convolutions detect sharp
-    local events (rainfall spikes) while the LSTM tracks slow baseflow trends.
-    """
-
-    def __init__(
-        self,
-        *,
-        sequence_input_dim: int,
-        static_input_dim: int,
-        future_input_dim: int,
-        horizon_count: int,
-        station_count: int,
-        embedding_dim: int = 16,
-        model_dim: int = 128,
-        conv_blocks: int = 3,
-        conv_kernel_size: int = 5,
-        recurrent_hidden_size: int = 128,
-        recurrent_layers: int = 2,
-        attention_heads: int = 8,
-        dropout: float = 0.1,
-        head_hidden_dim: int = 256,
-    ) -> None:
-        super().__init__()
-        self.station_embedding = nn.Embedding(station_count, embedding_dim)
-        self.revin = ReversibleInstanceNorm(sequence_input_dim)
-        self.input_projection = nn.Linear(sequence_input_dim, model_dim)
-        self.conv_blocks = nn.ModuleList(
-            [
-                _TemporalConvBlock(model_dim, kernel_size=conv_kernel_size, expansion=2, dropout=dropout)
-                for _ in range(int(conv_blocks))
-            ]
-        )
-        self.recurrent_encoder = nn.LSTM(
-            input_size=model_dim,
-            hidden_size=recurrent_hidden_size,
-            num_layers=recurrent_layers,
-            batch_first=True,
-            dropout=dropout if recurrent_layers > 1 else 0.0,
-            bidirectional=True,
-        )
-        fusion_dim = model_dim + (recurrent_hidden_size * 2)
-        self.history_projection = nn.Linear(fusion_dim, model_dim)
-        self.static_encoder = _StaticEncoder(static_input_dim + embedding_dim, model_dim, dropout)
-        self.future_encoder = _FutureFeatureEncoder(future_input_dim, horizon_count, model_dim, dropout)
-        self.cross_attention = nn.MultiheadAttention(
-            embed_dim=model_dim,
-            num_heads=attention_heads,
-            dropout=dropout,
-            batch_first=True,
-        )
-        self.global_pooling = _AttentionPooling(model_dim, model_dim)
-        self.decoder_grn = _GatedResidualNetwork((model_dim * 4) + 1, head_hidden_dim, head_hidden_dim, dropout)
-        self.output_projection = nn.Linear(head_hidden_dim, 1)
-
-    def forward(
-        self,
-        sequence_features: torch.Tensor,
-        static_features: torch.Tensor,
-        future_features: torch.Tensor,
-        station_index: torch.Tensor,
-        baseline: torch.Tensor,
-    ) -> torch.Tensor:
-        sequence_inputs = self.input_projection(self.revin(sequence_features))
-        conv_hidden = sequence_inputs
-        for block in self.conv_blocks:
-            conv_hidden = block(conv_hidden)
-
-        recurrent_hidden, _ = self.recurrent_encoder(sequence_inputs)
-        history_memory = self.history_projection(torch.cat([conv_hidden, recurrent_hidden], dim=-1))
-
-        station_embedding = self.station_embedding(station_index)
-        static_context = self.static_encoder(static_features, station_embedding)
-        future_tokens = self.future_encoder(future_features) + static_context.unsqueeze(1)
-        attended_future, _ = self.cross_attention(future_tokens, history_memory, history_memory)
-        global_context = self.global_pooling(history_memory, static_context).unsqueeze(1).expand_as(attended_future)
-        repeated_static = static_context.unsqueeze(1).expand_as(attended_future)
-
-        fused = self.decoder_grn(
-            torch.cat([future_tokens, attended_future, global_context, repeated_static, baseline.unsqueeze(-1)], dim=-1)
-        )
-        correction = self.output_projection(fused).squeeze(-1)
-        return baseline + correction
-
-
-# ── FlowNet: multi-scale conv + Mamba encoder + seq2seq LSTM decoder ────────
-
-
-class _MultiScaleFusion(nn.Module):
-    """Parallel temporal conv branches at different kernel sizes with learnable weighted merge.
-
-    Each branch independently processes the input with its own kernel size, capturing
-    patterns at different temporal scales. A learned softmax weighting blends the outputs.
-    Since each _TemporalConvBlock contains an internal residual, the weighted average of
-    branch outputs equals x + weighted_blend(per-scale modifications).
-    """
-
-    def __init__(self, model_dim: int, kernel_sizes: Iterable[int], dropout: float) -> None:
-        super().__init__()
-        kernel_list = [max(1, int(k)) for k in kernel_sizes]
-        self.branches = nn.ModuleList(
-            [_TemporalConvBlock(model_dim, kernel_size=k, expansion=2, dropout=dropout) for k in kernel_list]
-        )
-        self.branch_weights = nn.Parameter(torch.ones(len(kernel_list)))
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        # Each branch(x) returns x + scale-specific modification (residual inside)
-        branch_outputs = torch.stack([branch(x) for branch in self.branches], dim=0)  # (n, B, T, d)
-        weights = torch.softmax(self.branch_weights, dim=0)                           # (n,)
-        return (branch_outputs * weights.view(-1, 1, 1, 1)).sum(dim=0)               # (B, T, d)
-
-
-class ResidualHydroFlowNetForecaster(nn.Module):
-    """FlowNet: multi-scale conv encoder + Mamba SSM + seq2seq LSTM decoder.
-
-    Architecture overview
-    ---------------------
-    Encoder
-      1. RevIN per-sample normalization over all input channels.
-      2. Linear projection → model_dim.
-      3. Multi-scale parallel conv fusion (default kernels: 3, 7, 14 days):
-         three independent TemporalConvBlocks capture flash-event, soil-moisture,
-         and baseflow patterns simultaneously; outputs blended with learned softmax weights.
-      4. Stacked Mamba SSM blocks: selective state-space encoding that learns which
-         historical signals to propagate across long gaps (e.g., antecedent soil moisture
-         weeks before a flood).
-      5. Context-conditioned attention pooling → global history summary vector.
-
-    Decoder
-      6. Future covariate tokens: linear projection + learned horizon embedding + static bias.
-      7. 2-layer LSTM decoder initialized from global history summary, processes future tokens
-         one step per horizon — produces smooth, physically plausible forecast trajectories.
-      8. Cross-attention (decoder queries, encoder sequence keys/values) + GLU gating:
-         each decoder step retrieves the most relevant historical context for that horizon.
-      9. GRN fusion of attended decoder state + static context + per-step baseline value
-         → per-step correction added to the persistence baseline.
-
-    Design motivation for daily Slovak streamflow forecasting
-    ---------------------------------------------------------
-    - Multi-scale kernels 3/7/14 match flash-runoff / soil recharge / baseflow timescales.
-    - Mamba's selective scan outperforms biLSTM on long sparse memory (e.g., dry-spell state).
-    - The LSTM decoder with encoder-state initialization learns smooth inter-horizon
-      dependencies, unlike decoding all horizons independently.
-    - GRN gating stabilizes gradients through deep computation paths.
-    """
-
-    def __init__(
-        self,
-        *,
-        sequence_input_dim: int,
-        static_input_dim: int,
-        future_input_dim: int,
-        horizon_count: int,
-        station_count: int,
-        embedding_dim: int = 16,
-        model_dim: int = 128,
-        num_mamba_blocks: int = 3,
-        mamba_state_dim: int = 32,
-        multi_scale_kernels: Iterable[int] = (3, 7, 14),
-        attention_heads: int = 8,
-        decoder_lstm_layers: int = 2,
-        dropout: float = 0.1,
-        head_hidden_dim: int = 256,
-        use_parallel_scan: bool = True,
-    ) -> None:
-        super().__init__()
-        self.horizon_count = int(horizon_count)
-        self._future_input_dim = max(1, int(future_input_dim))
-        self._decoder_lstm_layers = int(decoder_lstm_layers)
-
-        # ── Normalization + projection ──────────────────────────────────────
-        self.station_embedding = nn.Embedding(station_count, embedding_dim)
-        self.revin = ReversibleInstanceNorm(sequence_input_dim)
-        self.channel_gate = nn.Sequential(
-            nn.Linear(sequence_input_dim, sequence_input_dim),
-            nn.Sigmoid(),
-        )
-        self.input_projection = nn.Linear(sequence_input_dim, model_dim)
-
-        # ── Multi-scale parallel conv ───────────────────────────────────────
-        self.multi_scale_conv = _MultiScaleFusion(model_dim, multi_scale_kernels, dropout)
-
-        # ── Mamba encoder blocks ────────────────────────────────────────────
-        self.mamba_blocks = nn.ModuleList(
-            [
-                _MambaBlock(model_dim, state_dim=int(mamba_state_dim), kernel_size=4, dropout=dropout,
-                            use_parallel_scan=use_parallel_scan)
-                for _ in range(int(num_mamba_blocks))
-            ]
-        )
-        self.encoder_norm = nn.LayerNorm(model_dim)
-
-        # ── Static context ──────────────────────────────────────────────────
-        self.static_encoder = _StaticEncoder(static_input_dim + embedding_dim, model_dim, dropout)
-        self.global_pooling = _AttentionPooling(model_dim, model_dim)
-
-        # ── Future token encoding ───────────────────────────────────────────
-        self.future_projection = _GatedResidualNetwork(
-            self._future_input_dim, head_hidden_dim, model_dim, dropout
-        )
-        self.horizon_embedding = nn.Embedding(self.horizon_count, model_dim)
-
-        # ── Seq2seq LSTM decoder ────────────────────────────────────────────
-        # GRN maps pooled history → initial hidden state for decoder LSTM
-        self.decoder_init_grn = _GatedResidualNetwork(model_dim, head_hidden_dim, model_dim, dropout)
-        self.decoder_lstm = nn.LSTM(
-            model_dim,
-            model_dim,
-            num_layers=self._decoder_lstm_layers,
-            batch_first=True,
-            dropout=dropout if self._decoder_lstm_layers > 1 else 0.0,
-        )
-
-        # ── Cross-attention + GLU gating ────────────────────────────────────
-        # Ensure model_dim is divisible by attention_heads
-        num_heads = int(attention_heads)
-        while model_dim % num_heads != 0 and num_heads > 1:
-            num_heads -= 1
-        self.cross_attention = nn.MultiheadAttention(
-            embed_dim=model_dim, num_heads=num_heads, dropout=dropout, batch_first=True
-        )
-        self.cross_attn_gate = nn.Linear(model_dim, model_dim * 2)
-        self.cross_attn_norm = nn.LayerNorm(model_dim)
-
-        # ── Output: GRN fusion → per-horizon correction ─────────────────────
-        # input: [dec_out(d) | static_context(d) | baseline_step(1)]
-        self.output_grn = _GatedResidualNetwork(
-            model_dim + model_dim + 1, head_hidden_dim, model_dim, dropout
-        )
-        self.output_projection = nn.Linear(model_dim, 1)
-
-    def forward(
-        self,
-        sequence_features: torch.Tensor,
-        static_features: torch.Tensor,
-        future_features: torch.Tensor,
-        station_index: torch.Tensor,
-        baseline: torch.Tensor,
-    ) -> torch.Tensor:
-        batch_size = int(sequence_features.size(0))
-
-        # ── Encoder ──────────────────────────────────────────────────────────
-        normed = self.revin(sequence_features)                           # (B, T, C)
-        gate = self.channel_gate(normed.mean(dim=1))                     # (B, C)
-        hidden = self.input_projection(normed * gate.unsqueeze(1))       # (B, T, d)
-        hidden = self.multi_scale_conv(hidden)                          # (B, T, d)
-        for block in self.mamba_blocks:
-            hidden = block(hidden)                                       # (B, T, d)
-        encoded = self.encoder_norm(hidden)                             # (B, T, d)
-
-        # ── Static context ────────────────────────────────────────────────────
-        station_emb = self.station_embedding(station_index)
-        static_context = self.static_encoder(static_features, station_emb)  # (B, d)
-        global_context = self.global_pooling(encoded, static_context)        # (B, d)
-
-        # ── Future tokens ─────────────────────────────────────────────────────
-        if future_features.size(-1) == 0:
-            future_features = torch.zeros(
-                batch_size, self.horizon_count, self._future_input_dim,
-                device=sequence_features.device, dtype=sequence_features.dtype,
-            )
-        fut = future_features[..., : self._future_input_dim]
-        if fut.size(-1) < self._future_input_dim:
-            pad = torch.zeros(
-                batch_size, self.horizon_count, self._future_input_dim - fut.size(-1),
-                device=fut.device, dtype=fut.dtype,
-            )
-            fut = torch.cat([fut, pad], dim=-1)
-
-        horizon_idx = torch.arange(self.horizon_count, device=sequence_features.device)
-        future_tokens = (
-            self.future_projection(fut)
-            + self.horizon_embedding(horizon_idx).unsqueeze(0)
-            + static_context.unsqueeze(1)
-        )  # (B, H, d)
-
-        # ── Seq2seq LSTM decoder ──────────────────────────────────────────────
-        # Initialize hidden state from pooled encoder summary via GRN
-        init_state = self.decoder_init_grn(global_context)                              # (B, d)
-        h0 = init_state.unsqueeze(0).expand(self._decoder_lstm_layers, -1, -1).contiguous()  # (L, B, d)
-        c0 = torch.zeros_like(h0)
-        dec_out, _ = self.decoder_lstm(future_tokens, (h0, c0))                         # (B, H, d)
-
-        # ── Cross-attention: decoder attends to full encoder sequence ─────────
-        attn_out, _ = self.cross_attention(dec_out, encoded, encoded)   # (B, H, d)
-        gate_h = self.cross_attn_gate(attn_out)                         # (B, H, 2d)
-        value, gate = gate_h.chunk(2, dim=-1)
-        dec_out = self.cross_attn_norm(dec_out + value * torch.sigmoid(gate))  # (B, H, d)
-
-        # ── Output: fuse decoder + static + baseline → per-horizon correction ─
-        static_expanded = static_context.unsqueeze(1).expand_as(dec_out)  # (B, H, d)
-        baseline_exp = baseline.unsqueeze(-1)                              # (B, H, 1)
-        fused = self.output_grn(
-            torch.cat([dec_out, static_expanded, baseline_exp], dim=-1)
-        )                                                                   # (B, H, d)
-        correction = self.output_projection(fused).squeeze(-1)             # (B, H)
         return baseline + correction

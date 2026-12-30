@@ -1,1 +1,1 @@
-"""Training package with shared entry points for XGBoost, baselines, and neural models."""
+"""Training of XGBoost (train.py) and of the neural networks (advanced_neural.py)."""

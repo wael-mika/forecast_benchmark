@@ -8,8 +8,8 @@ Use this script before building weather-based feature frames.
 
 Usage
 -----
-    .venv/Scripts/python scripts/download_reanalysis_data.py
-    .venv/Scripts/python scripts/download_reanalysis_data.py configs/reanalysis.yaml
+    python scripts/download_reanalysis_data.py
+    python scripts/download_reanalysis_data.py configs/reanalysis.yaml
 
 Inputs
 ------

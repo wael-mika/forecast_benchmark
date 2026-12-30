@@ -104,6 +104,7 @@ _FLUX_VARS = {
 
 
 def _rolling_agg(var: str) -> str:
+    """Rolling aggregate of a variable: sum for fluxes (precipitation, radiation, ET0), mean otherwise."""
     return "sum" if var in _FLUX_VARS else "mean"
 
 
@@ -275,9 +276,9 @@ def build_reanalysis_features(
 def _impute_hydro_columns(frame: pd.DataFrame, new_cols: list[str]) -> pd.DataFrame:
     """Fill NaNs in the newly added hydro columns with the per-column TRAIN mean.
 
-    Station 6158100 has no ERA5-Land coverage, so its soil columns are entirely
-    missing; filling them with the cross-station training-split mean keeps the
-    frame dense. This substitution is physically approximate and is disclosed.
+    In the published reanalysis_hydro_daily.parquet the soil columns of station
+    6158100 (Poprad) are empty (the file was assembled before its ERA5-Land
+    download; see docs/data.md), so they get the cross-station training mean.
     """
     train_mask = frame["split"] == "train"
     n_imputed = 0
@@ -297,6 +298,7 @@ def _impute_hydro_columns(frame: pd.DataFrame, new_cols: list[str]) -> pd.DataFr
 # ---------------------------------------------------------------------------
 
 def assert_no_future_columns(frame: pd.DataFrame, name: str) -> None:
+    """Fail if a frame holds a value from after the issue day (a _future_h<k> column)."""
     leaky = [c for c in frame.columns if re.search(r"_future_h\d+", c)]
     if leaky:
         raise AssertionError(f"Frame '{name}' contains forbidden future columns: {leaky}")
@@ -307,6 +309,7 @@ def assert_no_future_columns(frame: pd.DataFrame, name: str) -> None:
 # ---------------------------------------------------------------------------
 
 def main() -> None:
+    """Build the six feature frames and split_boundaries.csv in data/processed/features/."""
     data_dir = PROJECT_ROOT / "data" / "processed"
     out_dir = data_dir / "features"
     out_dir.mkdir(parents=True, exist_ok=True)

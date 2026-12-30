@@ -1,25 +1,15 @@
-"""Training helpers for tree-based models and simple deterministic baselines.
+"""XGBoost training and prediction (model ``xgboost_scaled``).
 
-This module contains the shared training entry points for the non-neural part
-of the benchmark. It handles single-target XGBoost runs, direct multi-horizon
-XGBoost runs, and no-train baselines such as persistence or seasonal naive.
-It also provides the small inference helpers needed to rebuild the exact
-feature view expected by saved XGBoost models.
+One booster is trained per lead time on the target ln(1 + Q(t+h)) as a z-score
+per gauge (``target_transform: log1p_station_z``); predictions are mapped back
+to m3/s. The inputs are all frame columns except identifiers and targets, plus
+the gauge ID as a categorical feature.
 
-Main helpers
-------------
-infer_feature_columns
-    Select model-ready input columns from a prepared feature frame.
-infer_direct_target_columns
-    Find the horizon-specific target columns in a direct setup.
-train_xgboost_experiment
-    Train one XGBoost model for a single target column.
-train_direct_xgboost_experiment
-    Train one XGBoost model per forecast horizon.
-run_direct_seasonal_naive_experiment
-    Build deterministic direct predictions without fitting a model.
-predict_with_xgboost / predict_direct_xgboost
-    Run inference with one saved booster or a full direct bundle.
+Main functions
+--------------
+train_direct_xgboost_experiment   train the three boosters and save them
+predict_direct_xgboost            predict with saved boosters, in m3/s
+infer_feature_columns             the model inputs of a feature frame
 """
 
 from __future__ import annotations
@@ -53,17 +43,6 @@ NON_FEATURE_COLUMNS = {
 
 
 @dataclass
-class TrainedXGBoostExperiment:
-    """Return bundle for a single-target XGBoost training run."""
-
-    booster: Any
-    feature_frame: pd.DataFrame
-    feature_columns: list[str]
-    artifact_dir: Path
-    training_summary: dict[str, Any]
-
-
-@dataclass
 class TrainedDirectXGBoostExperiment:
     """Return bundle for a direct multi-horizon XGBoost training run.
 
@@ -81,18 +60,8 @@ class TrainedDirectXGBoostExperiment:
     normalizer: Any = None
 
 
-@dataclass
-class TrainedDirectBaselineExperiment:
-    """Return bundle for a deterministic direct baseline with no fitted model."""
-
-    feature_frame: pd.DataFrame
-    target_columns: list[str]
-    prediction_columns_df: pd.DataFrame
-    artifact_dir: Path
-    training_summary: dict[str, Any]
-
-
 def _require_xgboost():
+    """Import xgboost, tolerating a second OpenMP runtime (KMP_DUPLICATE_LIB_OK)."""
     # Some environments load a conflicting OpenMP runtime before XGBoost.
     # This keeps import failures from surfacing on otherwise valid setups.
     os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
@@ -132,75 +101,6 @@ def infer_direct_target_columns(feature_df: pd.DataFrame) -> list[str]:
             if column.startswith("target_h") and not column.endswith("_ds")
         ],
         key=lambda column: int(column.removeprefix("target_h")),
-    )
-
-
-def run_direct_seasonal_naive_experiment(
-    feature_df: pd.DataFrame,
-    config: dict[str, Any],
-) -> TrainedDirectBaselineExperiment:
-    """Build direct baseline predictions using persistence or seasonal naive logic."""
-    artifact_dir = Path(config.get("artifact_dir", "artifacts/seasonal_naive"))
-    ensure_parent_dir(artifact_dir / "training_summary.json")
-
-    target_columns = infer_direct_target_columns(feature_df)
-    if not target_columns:
-        raise ValueError("No direct target columns found. Prepare the direct feature frame before running baselines.")
-
-    baseline_type = str(config.get("baseline_type", "persistence")).lower()
-    if baseline_type not in {"persistence", "seasonal_naive"}:
-        raise ValueError("baseline_type must be one of {'persistence', 'seasonal_naive'}.")
-
-    season_length = int(config.get("season_length", 7))
-    prediction_columns_df = pd.DataFrame(index=feature_df.index)
-
-    for target_column in target_columns:
-        horizon = int(target_column.removeprefix("target_h"))
-        if baseline_type == "persistence":
-            if "current_y" in feature_df.columns:
-                predictions = feature_df["current_y"]
-            elif "lag_1" in feature_df.columns:
-                predictions = feature_df["lag_1"]
-            else:
-                raise ValueError("Persistence baseline requires either 'current_y' or 'lag_1' in the feature frame.")
-        else:
-            source_offset = season_length - horizon
-            if source_offset < 0:
-                raise ValueError(
-                    f"season_length={season_length} is too short for horizon={horizon}. Increase the seasonal period."
-                )
-            if source_offset == 0:
-                if "current_y" not in feature_df.columns:
-                    raise ValueError("Seasonal naive requires 'current_y' when season_length equals the forecast horizon.")
-                predictions = feature_df["current_y"]
-            else:
-                source_column = f"lag_{source_offset}"
-                if source_column not in feature_df.columns:
-                    raise ValueError(
-                        f"Seasonal naive requires feature column {source_column!r} for horizon {horizon}."
-                    )
-                predictions = feature_df[source_column]
-
-        prediction_columns_df[f"prediction_h{horizon}"] = predictions.to_numpy(dtype=float)
-
-    training_summary = {
-        "model_name": str(config.get("model_name", "seasonal_naive")).lower(),
-        "baseline_type": baseline_type,
-        "season_length": season_length,
-        "target_columns": target_columns,
-        "train_rows": int((feature_df.get(config.get("split_column", "split")) == "train").sum()),
-        "validation_rows": int((feature_df.get(config.get("split_column", "split")) == "validation").sum()),
-        "test_rows": int((feature_df.get(config.get("split_column", "split")) == "test").sum()),
-    }
-    save_json(config, artifact_dir / "config_snapshot.json")
-    save_json(training_summary, artifact_dir / "training_summary.json")
-
-    return TrainedDirectBaselineExperiment(
-        feature_frame=feature_df.copy(),
-        target_columns=target_columns,
-        prediction_columns_df=prediction_columns_df.reset_index(drop=True),
-        artifact_dir=artifact_dir,
-        training_summary=training_summary,
     )
 
 
@@ -276,136 +176,6 @@ def _save_feature_importance(booster: Any, feature_columns: list[str], artifact_
         }
     ).sort_values("gain", ascending=False, kind="stable")
     save_csv(feature_importance_df, artifact_dir / "feature_importance.csv")
-
-
-def train_xgboost_experiment(
-    feature_df: pd.DataFrame,
-    config: dict[str, Any],
-) -> TrainedXGBoostExperiment:
-    """Train one XGBoost regressor on a prepared single-target feature frame."""
-    xgb = _require_xgboost()
-
-    split_column = config.get("split_column", "split")
-    target_column = config.get("target_column", "target")
-    artifact_dir = Path(config.get("artifact_dir", "artifacts/xgboost"))
-    ensure_parent_dir(artifact_dir / "model.json")
-
-    set_global_seed(int(config.get("seed", 42)))
-
-    base_feature_columns = infer_feature_columns(feature_df)
-    model_frame, feature_columns, enable_categorical = _prepare_model_frame(
-        feature_df,
-        base_feature_columns,
-        use_station_id_as_feature=bool(config.get("use_station_id_as_feature", True)),
-    )
-
-    train_df = model_frame.loc[model_frame[split_column] == "train"].reset_index(drop=True)
-    validation_df = model_frame.loc[model_frame[split_column] == "validation"].reset_index(drop=True)
-    test_df = model_frame.loc[model_frame[split_column] == "test"].reset_index(drop=True)
-
-    if train_df.empty:
-        raise ValueError("Training split is empty. Prepare the XGBoost feature frame before training.")
-    if validation_df.empty:
-        raise ValueError("Validation split is empty. Early stopping requires a validation split.")
-    if test_df.empty:
-        raise ValueError("Test split is empty. Evaluation requires a held-out test split.")
-
-    dtrain = _build_dmatrix(
-        xgb,
-        train_df,
-        feature_columns=feature_columns,
-        target_column=target_column,
-        enable_categorical=enable_categorical,
-    )
-    dvalidation = _build_dmatrix(
-        xgb,
-        validation_df,
-        feature_columns=feature_columns,
-        target_column=target_column,
-        enable_categorical=enable_categorical,
-    )
-
-    eval_metric = config.get("eval_metric", ["rmse", "mae"])
-    params = {
-        "objective": config.get("objective", "reg:squarederror"),
-        "eval_metric": eval_metric,
-        "tree_method": config.get("tree_method", "hist"),
-        "learning_rate": config.get("learning_rate", 0.05),
-        "max_depth": int(config.get("max_depth", 6)),
-        "min_child_weight": float(config.get("min_child_weight", 1.0)),
-        "subsample": float(config.get("subsample", 0.8)),
-        "colsample_bytree": float(config.get("colsample_bytree", 0.8)),
-        "reg_lambda": float(config.get("reg_lambda", 1.0)),
-        "reg_alpha": float(config.get("reg_alpha", 0.0)),
-        "seed": int(config.get("seed", 42)),
-        "verbosity": int(config.get("verbosity", 1)),
-    }
-
-    callbacks: list[Any] = []
-    early_stopping_rounds = int(config.get("early_stopping_rounds", 50))
-    if early_stopping_rounds > 0:
-        early_stopping_metric = config.get(
-            "early_stopping_metric",
-            eval_metric[0] if isinstance(eval_metric, list) else eval_metric,
-        )
-        callbacks.append(
-            xgb.callback.EarlyStopping(
-                rounds=early_stopping_rounds,
-                metric_name=early_stopping_metric,
-                data_name="validation",
-                save_best=True,
-            )
-        )
-
-    checkpoint_interval = int(config.get("checkpoint_interval", 0))
-    if checkpoint_interval > 0:
-        callbacks.append(_build_training_checkpoint_callback(xgb, artifact_dir / "checkpoints", checkpoint_interval))
-
-    evals_result: dict[str, dict[str, list[float]]] = {}
-    booster = xgb.train(
-        params=params,
-        dtrain=dtrain,
-        num_boost_round=int(config.get("num_boost_round", 500)),
-        evals=[(dtrain, "train"), (dvalidation, "validation")],
-        evals_result=evals_result,
-        callbacks=callbacks,
-        verbose_eval=config.get("verbose_eval", 25),
-    )
-
-    best_iteration = getattr(booster, "best_iteration", None)
-    trained_rounds = int(best_iteration) + 1 if best_iteration is not None else booster.num_boosted_rounds()
-
-    booster.save_model(str(artifact_dir / "model.json"))
-    booster.save_model(str(artifact_dir / f"model_rounds_{trained_rounds:04d}.json"))
-
-    _save_feature_importance(booster, feature_columns, artifact_dir)
-
-    training_summary = {
-        "objective": params["objective"],
-        "eval_metric": eval_metric,
-        "requested_num_boost_round": int(config.get("num_boost_round", 500)),
-        "trained_num_boost_round": trained_rounds,
-        "best_iteration": None if best_iteration is None else int(best_iteration),
-        "best_score": None if getattr(booster, "best_score", None) is None else float(getattr(booster, "best_score")),
-        "feature_count": len(feature_columns),
-        "train_rows": int(len(train_df)),
-        "validation_rows": int(len(validation_df)),
-        "test_rows": int(len(test_df)),
-        "use_station_id_as_feature": bool(config.get("use_station_id_as_feature", True)),
-        "feature_columns": feature_columns,
-    }
-
-    save_json(config, artifact_dir / "config_snapshot.json")
-    save_json(training_summary, artifact_dir / "training_summary.json")
-    save_json({"evals_result": evals_result}, artifact_dir / "evals_result.json")
-
-    return TrainedXGBoostExperiment(
-        booster=booster,
-        feature_frame=model_frame,
-        feature_columns=feature_columns,
-        artifact_dir=artifact_dir,
-        training_summary=training_summary,
-    )
 
 
 SUPPORTED_TARGET_TRANSFORMS = {"log1p_station_z"}

@@ -1,1 +1,1 @@
-"""Evaluation package with shared metrics, prediction-table builders, and plot helpers."""
+"""Scores of the forecasts (metrics.py) and the long prediction tables (pipeline.py)."""

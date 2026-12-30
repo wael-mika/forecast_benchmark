@@ -1,1 +1,1 @@
-"""Shared utility package with small helpers for config, I/O, logging, and reproducibility."""
+"""Small helpers: config reading, file output, logging, seeds and the git-commit stamp."""

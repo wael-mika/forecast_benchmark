@@ -1,1 +1,1 @@
-"""Model interfaces for later milestones."""
+"""The neural networks (advanced_neural.py)."""

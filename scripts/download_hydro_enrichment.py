@@ -22,7 +22,7 @@ Outputs
 
 Usage
 -----
-    .venv/Scripts/python scripts/download_hydro_enrichment.py
+    python scripts/download_hydro_enrichment.py
 
 Notes
 -----
@@ -96,6 +96,7 @@ RATE_LIMIT_WAIT = 3700  # seconds — open-meteo free tier resets at the top of 
 
 
 def _curl_json(url: str, *, max_attempts: int = 3, wait: int = 65) -> Any:
+    """GET a URL with curl and parse the JSON."""
     for attempt in range(1, max_attempts + 1):
         raw = subprocess.check_output(["curl", "-sSL", url], text=True)
         payload = json.loads(raw)
@@ -126,6 +127,7 @@ def _build_batch_daily_url(
     variables: tuple[str, ...],
     model: str,
 ) -> str:
+    """Open-Meteo archive URL for daily variables at several locations."""
     start = min(s.start_date for s in specs)
     end = max(s.end_date for s in specs)
     q = urllib.parse.urlencode({
@@ -146,6 +148,7 @@ def _build_single_hourly_url(
     variables: tuple[str, ...],
     model: str,
 ) -> str:
+    """Open-Meteo archive URL for hourly variables at one location."""
     q = urllib.parse.urlencode({
         "latitude": f"{spec.latitude:.4f}",
         "longitude": f"{spec.longitude:.4f}",
@@ -163,6 +166,7 @@ def _build_single_hourly_url(
 # ---------------------------------------------------------------------------
 
 def _load_json_cache(path: Path) -> dict[str, Any] | None:
+    """A cached response, or None if missing or an error."""
     if not path.exists():
         return None
     with path.open(encoding="utf-8") as fh:
@@ -173,6 +177,7 @@ def _load_json_cache(path: Path) -> dict[str, Any] | None:
 
 
 def _save_json_cache(path: Path, payload: dict[str, Any]) -> None:
+    """Save a response to the cache."""
     ensure_parent_dir(path)
     with path.open("w", encoding="utf-8") as fh:
         json.dump(payload, fh)
@@ -241,6 +246,7 @@ def _download_daily_model(
 def _daily_payload_to_frame(
     payload: dict[str, Any], *, unique_id: str, prefix: str
 ) -> pd.DataFrame:
+    """One daily response -> (ds, unique_id, <prefix><variable>...) rows."""
     daily = payload.get("daily", {})
     if "time" not in daily:
         raise ValueError(f"No 'time' in daily payload for {unique_id}.")
@@ -262,6 +268,7 @@ def _download_hourly_station(
     model: str,
     variables: tuple[str, ...],
 ) -> dict[str, Any]:
+    """Hourly response for one gauge, from the cache or downloaded."""
     cache_path = raw_dir / f"{model}_hourly" / f"{spec.unique_id}.json"
     cached = _load_json_cache(cache_path)
     if cached is not None:
@@ -278,6 +285,7 @@ def _download_hourly_station(
 def _hourly_payload_to_daily_frame(
     payload: dict[str, Any], *, unique_id: str, prefix: str
 ) -> pd.DataFrame:
+    """Hourly response -> daily means per gauge."""
     hourly = payload.get("hourly", {})
     if "time" not in hourly:
         raise ValueError(f"No 'time' in hourly payload for {unique_id}.")
