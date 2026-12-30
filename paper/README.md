@@ -1,7 +1,8 @@
 # Tables and figures of the paper
 
-Run every step from the repository root with `python -m paper.<script>`. Each script starts with a short
-description of what it computes and which files it reads and writes.
+Run every step from the repository root with `python -m paper.<script>`, or all of them in order with
+`python -m paper`. Each script starts with a short description of what it computes and which files it reads
+and writes.
 
 ## Steps
 

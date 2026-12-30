@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "forecast-benchmark"
-version = "0.1.0"
-description = "Daily river discharge forecasting benchmark foundation and ingestion pipeline."
+version = "1.0.0"
+description = "Benchmark of data-driven daily discharge forecasts at 20 Slovak gauges (code of the JHRS paper)."
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
